@@ -62,7 +62,7 @@ import { matchManualReport } from "@/lib/dispatchReport";
 import { deliveryRate, fmtInt, fmtPct, rateTone, RATE_TONE_CLASS } from "@/lib/format";
 
 
-export function PortalSubmissionsList({ token }: { token: string | null }) {
+export function PortalSubmissionsList({ token, readOnly = false }: { token: string | null; readOnly?: boolean }) {
   const { overview, ensureFreshOverview, requestChange, uploadFile, deleteSubmission } = usePortal(token);
   const submissions = overview?.submissions || [];
 
@@ -374,6 +374,7 @@ export function PortalSubmissionsList({ token }: { token: string | null }) {
                                 size="sm"
                                 variant="ghost"
                                 className="text-destructive hover:text-destructive flex-1"
+                                disabled={readOnly}
                                 onClick={() => setDeleteTarget({ id: s.id, title })}
                               >
                                 <Trash2 className="h-3.5 w-3.5 mr-1" /> Excluir
@@ -401,7 +402,7 @@ export function PortalSubmissionsList({ token }: { token: string | null }) {
                                 size="sm"
                                 variant="outline"
                                 className="flex-1"
-                                disabled={hasPendingChange}
+                                disabled={hasPendingChange || readOnly}
                                 onClick={() => {
                                   setLockedInfo({ id: s.id, title, status: meta.label });
                                   setRequestMessage("");

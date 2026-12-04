@@ -11,6 +11,10 @@ import { PortalSubmissionsList } from "@/components/portal/PortalSubmissionsList
 import { PortalPresets } from "@/components/portal/PortalPresets";
 import { ClientOverview } from "@/components/portal/ClientOverview";
 import { cn } from "@/lib/utils";
+import { usePortalBlocks } from "@/hooks/usePortalBlocks";
+import { PORTAL_AREAS, type PortalArea } from "@/lib/portalAreas";
+import { PortalMaintenancePanel, PortalReadOnlyBanner } from "@/components/portal/PortalMaintenance";
+import { PortalNoticesDialog } from "@/components/portal/PortalNoticesDialog";
 
 type TabKey = "home" | "new" | "mine" | "presets";
 
@@ -21,12 +25,21 @@ const TABS: { key: TabKey; label: string; short: string; icon: typeof Plus }[] =
   { key: "presets", label: "Modelos de Demanda", short: "Modelos", icon: BookmarkPlus },
 ];
 
+/** Aba → área que um aviso de manutenção pode bloquear (mesmas chaves do portal do cliente). */
+const TAB_AREA: Partial<Record<TabKey, PortalArea>> = {
+  new: "whatsapp_new",
+  presets: "whatsapp_presets",
+  mine: "whatsapp_mine",
+};
+
 function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () => void; email?: string }) {
   const { loading, error } = usePortalContext();
   const { branding } = usePartnerBranding(slug);
   const [tab, setTab] = useState<TabKey>("home");
   const [editingSubmission, setEditingSubmission] = useState<any | null>(null);
   const [prefill, setPrefill] = useState<{ presetName?: string; payload: any } | null>(null);
+  const { noticeFor } = usePortalBlocks();
+  const isBlocked = (t: TabKey) => !!noticeFor(TAB_AREA[t]);
 
   const go = (key: TabKey) => {
     if (key === "new") {
@@ -60,6 +73,11 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
     );
   }
 
+  const areaMeta = PORTAL_AREAS.find((a) => a.key === TAB_AREA[tab]);
+  const blockNotice = noticeFor(TAB_AREA[tab]);
+  const fullyBlocked = !!blockNotice && !areaMeta?.readOnlyWhenBlocked;
+  const readOnly = !!blockNotice && !!areaMeta?.readOnlyWhenBlocked;
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="sticky top-0 z-20 bg-card/90 backdrop-blur border-b">
@@ -90,6 +108,9 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
                   )}
                 >
                   <Icon className="h-4 w-4" /> {t.label}
+                  {isBlocked(t.key) && (
+                    <span className="ml-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600">manutenção</span>
+                  )}
                 </button>
               );
             })}
@@ -98,6 +119,10 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
       </header>
 
       <main className="flex-1 px-4 sm:px-6 py-6 pb-24 md:pb-8">
+        {blockNotice && fullyBlocked ? (
+          <PortalMaintenancePanel notice={blockNotice} areaName={TABS.find((t) => t.key === tab)?.label || ""} />
+        ) : (<>
+        {blockNotice && readOnly && <PortalReadOnlyBanner notice={blockNotice} />}
         {tab === "home" && <ClientOverview onNew={() => go("new")} onPresets={() => go("presets")} onSeeAll={() => go("mine")} />}
         {tab === "new" && (
           <PortalSubmissionForm
@@ -117,7 +142,7 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
               <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Minhas solicitações</h1>
               <p className="text-sm text-muted-foreground">Acompanhe o status e o relatório de entrega de cada demanda.</p>
             </div>
-            <PortalSubmissionsList token={null} />
+            <PortalSubmissionsList token={null} readOnly={readOnly} />
           </div>
         )}
         {tab === "presets" && (
@@ -130,6 +155,7 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
             }}
           />
         )}
+        </>)}
       </main>
 
       {/* Navegação inferior no celular */}
@@ -151,6 +177,7 @@ function ClientShell({ slug, onSignOut, email }: { slug: string; onSignOut: () =
                 <Icon className="h-5 w-5" />
               )}
               {t.short}
+              {isBlocked(t.key) && <span className="text-[9px] font-semibold text-amber-600">manutenção</span>}
             </button>
           );
         })}
@@ -175,6 +202,7 @@ export default function ClientHome() {
   return (
     <PortalProvider>
       <ClientShell slug={slug} onSignOut={signOut} email={user?.email} />
+      <PortalNoticesDialog />
     </PortalProvider>
   );
 }
