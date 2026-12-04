@@ -9,7 +9,6 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Calendar } from "@/components/ui/calendar";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Dialog,
   DialogContent,
@@ -19,10 +18,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { usePortal } from "@/hooks/usePortal";
+import { PortalTimeSlotPicker } from "./PortalTimeSlotPicker";
+import { PortalMessageModelPicker } from "./PortalMessageModelPicker";
+import { modelPreview, modelProblem, modelValues } from "@/lib/portalMessageModels";
+import type { PortalMessageModel } from "@/contexts/PortalContext";
 import { WhatsAppPreview } from "./WhatsAppPreview";
 import { driveThumbnailUrl, driveStreamUrl } from "@/lib/driveMedia";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { BUTTON_LABEL_OPTIONS, formatTestNumbers, testNumbersAreValid } from "@/lib/whatsappFields";
+import { PORTAL_BUTTON_LABEL, buttonLinkIsValid, formatTestNumbers, testNumbersAreValid } from "@/lib/whatsappFields";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 import {
@@ -39,7 +41,6 @@ import {
   X,
   AlertTriangle,
   MessageCircle,
-  Plus,
   MousePointerClick,
   User,
   Users,
@@ -53,6 +54,19 @@ import {
 
 const MAX_SIZE = 20 * 1024 * 1024;
 const MIN_LEAD_HOURS = 3;
+// Etapas do assistente: data e horário têm etapa própria, antes da lista.
+const SCHEDULE_STEP = 3 as const;
+const LAST_STEP = 5 as const;
+// No portal a mensagem tem exatamente um botão, sempre "CLIQUE AQUI"; só o link muda.
+const portalButtons = (link?: unknown) => [{ label: PORTAL_BUTTON_LABEL, link: typeof link === "string" ? link : "" }];
+// Limites reais do WhatsApp/Infobip para mídia de template (mesmos valores de
+// supabase/functions/_shared/media-guard.ts, que rejeita o disparo no backend
+// se o admin tentar enviar acima disso) — validar aqui evita que o cliente
+// suba um arquivo que só vai travar o disparo depois, no admin.
+const DEMAND_MEDIA_LIMITS: Record<"image" | "video", number> = {
+  image: 5 * 1024 * 1024,
+  video: 16 * 1024 * 1024,
+};
 
 const DEMAND_STATUS_META: Record<string, { label: string; cls: string }> = {
   pendente: { label: "A Fazer", cls: "bg-warning/20 text-warning" },
@@ -80,6 +94,8 @@ interface MediaItem {
   mimeType: string;
   fileName: string;
 }
+
+type UploadStatus = "idle" | "uploading" | "error";
 
 export interface EditingSubmission {
   id: string;
@@ -112,7 +128,8 @@ export function PortalSubmissionForm({
   prefill?: { presetName?: string; payload: any } | null;
   onDone?: () => void;
 }) {
-  const { submitDispatch, updateSubmission, submissions, uploadFile, savePreset } = usePortal(token);
+  const { submitDispatch, updateSubmission, submissions, uploadFile, savePreset, loadMessageModels } = usePortal(token);
+  // Standalone dispatch: each submission carries its own WhatsApp profile.
   const [actionName, setActionName] = useState("");
   const [historyPage, setHistoryPage] = useState(0);
   const [wabaName, setWabaName] = useState("");
@@ -121,6 +138,30 @@ export function PortalSubmissionForm({
   const [wabaPhotoDriveId, setWabaPhotoDriveId] = useState("");
   const [wabaPhotoStoragePath, setWabaPhotoStoragePath] = useState("");
   const [messageText, setMessageText] = useState("");
+  // Modelos do admin: com algum ativo, o cliente escolhe um e preenche só os campos;
+  // sem nenhum (ou sem a migração), segue o texto livre. null = carregando.
+  const [models, setModels] = useState<PortalMessageModel[] | null>(null);
+  const [modelId, setModelId] = useState("");
+  const [modelVals, setModelVals] = useState<string[]>([]);
+  const usingModels = (models?.length ?? 0) > 0;
+  const activeModel = models?.find((m) => m.id === modelId) ?? null;
+  useEffect(() => {
+    let alive = true;
+    loadMessageModels()
+      .then((list) => alive && setModels(list))
+      .catch(() => alive && setModels([]));
+    return () => {
+      alive = false;
+    };
+  }, [loadMessageModels]);
+  useEffect(() => {
+    if (usingModels) setMessageText(activeModel ? modelPreview(activeModel, modelVals) : "");
+  }, [usingModels, activeModel, modelVals]);
+  /** Erro da mensagem (modelo ou texto livre), ou null. */
+  const messageProblem = () => {
+    if (usingModels) return activeModel ? modelProblem(activeModel, modelVals) : "Escolha um modelo de mensagem";
+    return messageText.trim() ? null : "O texto da mensagem é obrigatório";
+  };
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [contactListUrls, setContactListUrls] = useState<string[]>([]);
   const [contactListNames, setContactListNames] = useState<string[]>([]);
@@ -128,8 +169,11 @@ export function PortalSubmissionForm({
   const [contactListDriveIds, setContactListDriveIds] = useState<string[]>([]);
   const [dispatchDate, setDispatchDate] = useState<Date | undefined>(undefined);
   const [scheduledTime, setScheduledTime] = useState("");
+  // Horários em módulos (admin): a vaga já respeita a antecedência, então os avisos de prazo saem.
+  const [slotsMode, setSlotsMode] = useState(false);
+  const [slotsRefresh, setSlotsRefresh] = useState(0);
   const [observations, setObservations] = useState("");
-  const [buttons, setButtons] = useState<{ label: string; link: string }[]>([]);
+  const [buttons, setButtons] = useState<{ label: string; link: string }[]>(() => portalButtons());
   const [testNumbers, setTestNumbers] = useState("");
   const [uploading, setUploading] = useState<string | null>(null);
   const [photoProgress, setPhotoProgress] = useState(0);
@@ -146,6 +190,7 @@ export function PortalSubmissionForm({
   const contactRef = useRef<HTMLInputElement>(null);
   const profilePhotoRef = useRef<HTMLInputElement>(null);
 
+  // ---- Edit mode prefill ----
   useEffect(() => {
     if (!editing) return;
     setActionName(editing.action_name || "");
@@ -160,7 +205,7 @@ export function PortalSubmissionForm({
     setObservations(editing.observations || "");
     setTestNumbers((editing as any)?.test_numbers || "");
     const btns = Array.isArray(editing.buttons) ? editing.buttons : [];
-    setButtons(btns.map((b: any) => ({ label: String(b?.label || ""), link: String(b?.link || "") })));
+    setButtons(portalButtons(btns[0]?.link));
     const items = Array.isArray(editing.media_items) ? editing.media_items : [];
     setMediaItems(
       items.map((m: any) => ({
@@ -187,6 +232,10 @@ export function PortalSubmissionForm({
     setCurrentStep(1);
   }, [editing]);
 
+  // ---- Modelo (demanda pré-fixa) prefill ----
+  // Preenche conteúdo reutilizável: perfil, mensagem, mídias, botões e
+  // observações. Data, horário e lista de contatos continuam em branco —
+  // são sempre definidos pelo usuário a cada envio.
   const [presetSourceName, setPresetSourceName] = useState("");
   useEffect(() => {
     if (!prefill?.payload) return;
@@ -199,14 +248,11 @@ export function PortalSubmissionForm({
     setWabaPhotoDriveId(String(p.waba_profile_photo_drive_id || ""));
     setWabaPhotoStoragePath(String(p.waba_profile_photo_storage_path || ""));
     setMessageText(String(p.message_text || ""));
+    setModelId(String(p.copy_preset_id || ""));
+    setModelVals(Array.isArray(p.template_values) ? p.template_values.map(String) : []);
     setObservations(String(p.observations || ""));
     setTestNumbers(String(p.test_numbers || ""));
-    setButtons(
-      (Array.isArray(p.buttons) ? p.buttons : []).map((b: any) => ({
-        label: String(b?.label || ""),
-        link: String(b?.link || ""),
-      })),
-    );
+    setButtons(portalButtons(Array.isArray(p.buttons) ? p.buttons[0]?.link : ""));
     setMediaItems(
       (Array.isArray(p.media_items) ? p.media_items : []).map((m: any) => ({
         url: String(m?.url || ""),
@@ -221,6 +267,7 @@ export function PortalSubmissionForm({
     setCurrentStep(1);
   }, [prefill]);
 
+  // ---- Salvar conteúdo atual como modelo ----
   const [presetDialogOpen, setPresetDialogOpen] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [presetDescription, setPresetDescription] = useState("");
@@ -244,6 +291,7 @@ export function PortalSubmissionForm({
           waba_profile_photo_drive_id: wabaPhotoDriveId,
           waba_profile_photo_storage_path: wabaPhotoStoragePath,
           message_text: messageText.trim(),
+          ...(activeModel ? { copy_preset_id: activeModel.id, template_values: modelValues(activeModel, modelVals) } : {}),
           media_items: mediaItems,
           buttons: buttons.filter((b) => b.label.trim()),
           observations: observations.trim(),
@@ -261,6 +309,7 @@ export function PortalSubmissionForm({
     }
   };
 
+  // ---- 3h advance warning ----
   const leadHours = useMemo(() => {
     if (!dispatchDate || !scheduledTime) return null;
     const [h, m] = scheduledTime.split(":").map(Number);
@@ -269,7 +318,7 @@ export function PortalSubmissionForm({
     target.setHours(h, m, 0, 0);
     return (target.getTime() - Date.now()) / (1000 * 60 * 60);
   }, [dispatchDate, scheduledTime]);
-  const belowLeadTime = leadHours !== null && leadHours < MIN_LEAD_HOURS;
+  const belowLeadTime = !slotsMode && leadHours !== null && leadHours < MIN_LEAD_HOURS;
 
   const handleProfilePhotoUpload = async (file: File) => {
     if (file.size > MAX_SIZE) {
@@ -294,14 +343,15 @@ export function PortalSubmissionForm({
     }
   };
 
-  type WizardStep = 1 | 2 | 3 | 4;
+  type WizardStep = 1 | 2 | 3 | 4 | 5;
   const [currentStep, setCurrentStep] = useState<WizardStep>(1);
 
   const stepsMeta = [
     { id: 1 as const, label: "Perfil WhatsApp", icon: User },
     { id: 2 as const, label: "Mensagem", icon: MessageSquare },
-    { id: 3 as const, label: "Lista de Contatos", icon: Users },
-    { id: 4 as const, label: "Confirmação", icon: ClipboardCheck },
+    { id: SCHEDULE_STEP, label: "Data e Horário", icon: CalendarIcon },
+    { id: 4 as const, label: "Lista de Contatos", icon: Users },
+    { id: LAST_STEP, label: "Confirmação", icon: ClipboardCheck },
   ];
 
   const goNext = () => {
@@ -324,41 +374,56 @@ export function PortalSubmissionForm({
       }
     }
     if (currentStep === 2) {
-      if (!messageText.trim()) {
-        toast.error("O texto da mensagem é obrigatório");
-        return;
-      }
-      if (!dispatchDate) {
-        toast.error("A data do disparo é obrigatória");
-        return;
-      }
-      if (!scheduledTime.trim()) {
-        toast.error("O horário do disparo é obrigatório");
+      const msgProblem = messageProblem();
+      if (msgProblem) {
+        toast.error(msgProblem);
         return;
       }
       const validBtns = buttons.filter((b) => b.label.trim() && b.link.trim());
       if (validBtns.length === 0) {
-        toast.error("Adicione ao menos 1 botão com link");
+        toast.error("Informe o link do botão CLIQUE AQUI");
+        return;
+      }
+      const badLink = validBtns.find((b) => !buttonLinkIsValid(b.link));
+      if (badLink) {
+        toast.error("O link do botão precisa ser uma URL (https://...) ou um telefone válido");
         return;
       }
     }
-    if (currentStep === 3) {
+    if (currentStep === SCHEDULE_STEP) {
+      if (!dispatchDate) {
+        toast.error("Escolha a data do disparo");
+        return;
+      }
+      if (!scheduledTime.trim()) {
+        toast.error(slotsMode ? "Escolha um dos horários disponíveis" : "Informe o horário do disparo");
+        return;
+      }
+    }
+    if (currentStep === 4) {
+      // A lista de contatos deixou de ser obrigatória: o cliente pode enviar
+      // depois. Apenas avisamos que a demanda ficará pendente sem ela.
       if (contactListUrls.length === 0) {
         toast.warning("Solicitação sem lista de contatos", {
           description: "A demanda só avança quando a lista for enviada.",
         });
       }
     }
-    setCurrentStep((prev) => (prev < 4 ? ((prev + 1) as WizardStep) : prev));
+    setCurrentStep((prev) => (prev < LAST_STEP ? ((prev + 1) as WizardStep) : prev));
   };
   const goPrev = () => setCurrentStep((prev) => (prev > 1 ? ((prev - 1) as WizardStep) : prev));
 
   const handleMediaUpload = async (files: FileList) => {
     const arr = Array.from(files);
-    const oversize = arr.find((f) => f.size > MAX_SIZE);
+    const oversize = arr.find((f) => {
+      const kind = f.type.startsWith("video/") ? "video" : "image";
+      return f.size > DEMAND_MEDIA_LIMITS[kind];
+    });
     if (oversize) {
+      const kind = oversize.type.startsWith("video/") ? "video" : "image";
+      const limitMb = DEMAND_MEDIA_LIMITS[kind] / 1024 / 1024;
       setFileSizeWarning(
-        `O arquivo "${oversize.name}" (${(oversize.size / 1024 / 1024).toFixed(1)}MB) ultrapassa o limite de 20MB. Você pode enviar o arquivo diretamente pelo WhatsApp que nós adicionamos para você.`,
+        `O arquivo "${oversize.name}" (${(oversize.size / 1024 / 1024).toFixed(1)}MB) ultrapassa o limite de ${limitMb}MB para ${kind === "video" ? "vídeo" : "imagem"} do WhatsApp. Comprima o arquivo e tente de novo, ou envie diretamente pelo WhatsApp que nós adicionamos para você.`,
       );
       return;
     }
@@ -403,11 +468,18 @@ export function PortalSubmissionForm({
   };
 
   const handleContactListUpload = async (files: FileList) => {
+    const arr = Array.from(files);
+    const invalidFile = arr.find((f) => !/\.(csv|xlsx|xls)$/i.test(f.name));
+    if (invalidFile) {
+      setContactsUploadError(
+        `O arquivo "${invalidFile.name}" não é CSV nem XLSX/XLS. Envie a lista de contatos apenas nesses formatos.`,
+      );
+      return;
+    }
     setUploading("contacts");
     setContactsUploadError(null);
     setContactsProgress(0);
     try {
-      const arr = Array.from(files);
       const totalBytes = arr.reduce((s, f) => s + f.size, 0) || 1;
       const perFileLoaded = new Array(arr.length).fill(0);
       const results = await Promise.all(
@@ -440,8 +512,9 @@ export function PortalSubmissionForm({
   };
 
   const handleSubmit = async () => {
-    if (!messageText.trim()) {
-      setError("O texto da mensagem é obrigatório");
+    const msgProblem = messageProblem();
+    if (msgProblem) {
+      setError(msgProblem);
       return;
     }
     if (!dispatchDate) {
@@ -458,7 +531,13 @@ export function PortalSubmissionForm({
       const validButtons = buttons.filter((b) => b.label.trim());
       const validButtonsWithLink = validButtons.filter((b) => b.link.trim());
       if (validButtonsWithLink.length === 0) {
-        setError("Adicione ao menos 1 botão com link");
+        setError("Informe o link do botão CLIQUE AQUI");
+        setSubmitting(false);
+        return;
+      }
+      const invalidLinkButton = validButtonsWithLink.find((b) => !buttonLinkIsValid(b.link));
+      if (invalidLinkButton) {
+        setError(`O botão "${invalidLinkButton.label}" precisa de uma URL (https://...) ou um número de telefone válido`);
         setSubmitting(false);
         return;
       }
@@ -472,6 +551,9 @@ export function PortalSubmissionForm({
         waba_profile_photo_drive_id: wabaPhotoDriveId,
         waba_profile_photo_storage_path: wabaPhotoStoragePath,
         message_text: messageText.trim(),
+        ...(usingModels && activeModel
+          ? { copy_preset_id: activeModel.id, template_values: modelValues(activeModel, modelVals) }
+          : {}),
         media_url: firstMedia?.url || "",
         media_storage_path: firstMedia?.storagePath || undefined,
         media_drive_file_id: firstMedia?.driveFileId || undefined,
@@ -502,6 +584,8 @@ export function PortalSubmissionForm({
       setWabaPhotoDriveId("");
       setWabaPhotoStoragePath("");
       setMessageText("");
+      setModelId("");
+      setModelVals([]);
       setMediaItems([]);
       setContactListUrls([]);
       setContactListNames([]);
@@ -510,13 +594,17 @@ export function PortalSubmissionForm({
       setDispatchDate(undefined);
       setScheduledTime("");
       setObservations("");
-      setButtons([]);
+      setButtons(portalButtons());
       setTestNumbers("");
       setFileSizeWarning(null);
       setCurrentStep(1);
       setTimeout(() => setSuccess(false), 3000);
     } catch (e: unknown) {
       setError(getErrorMessage(e));
+      // Ex.: o módulo lotou enquanto o cliente preenchia — volta para a etapa
+      // de data e horário com as vagas atuais.
+      setSlotsRefresh((k) => k + 1);
+      if ((e as { status?: number } | null)?.status === 409) setCurrentStep(SCHEDULE_STEP);
     } finally {
       setSubmitting(false);
     }
@@ -587,7 +675,7 @@ export function PortalSubmissionForm({
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
-            {/* ===== STEP 1: WhatsApp Profile ===== */}
+            {/* ===== STEP 1: WhatsApp Profile (read-only summary) ===== */}
             {currentStep === 1 && (
               <div className="space-y-3">
                 <div className="space-y-2">
@@ -712,14 +800,30 @@ export function PortalSubmissionForm({
               <>
                 <div className="space-y-2">
                   <Label className="flex items-center gap-1.5">
-                    <MessageSquare className="h-4 w-4" /> Texto da Mensagem *
+                    <MessageSquare className="h-4 w-4" /> {usingModels ? "Modelo da Mensagem *" : "Texto da Mensagem *"}
                   </Label>
-                  <Textarea
-                    value={messageText}
-                    onChange={(e) => setMessageText(e.target.value)}
-                    placeholder="Digite o texto da mensagem..."
-                    rows={4}
-                  />
+                  {models === null ? (
+                    <p className="text-sm text-muted-foreground flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" /> Carregando modelos…
+                    </p>
+                  ) : usingModels ? (
+                    <PortalMessageModelPicker
+                      models={models}
+                      modelId={modelId}
+                      values={modelVals}
+                      onChange={(id, vals) => {
+                        setModelId(id);
+                        setModelVals(vals);
+                      }}
+                    />
+                  ) : (
+                    <Textarea
+                      value={messageText}
+                      onChange={(e) => setMessageText(e.target.value)}
+                      placeholder="Digite o texto da mensagem..."
+                      rows={4}
+                    />
+                  )}
                 </div>
 
                 <div className="space-y-2">
@@ -851,130 +955,99 @@ export function PortalSubmissionForm({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-2">
-                    <Label className="flex items-center gap-1.5">
-                      <CalendarIcon className="h-4 w-4" /> Data do Disparo *
-                    </Label>
-                    <Popover>
-                      <PopoverTrigger asChild>
-                        <Button variant="outline" className="w-full justify-start text-left font-normal">
-                          <CalendarIcon className="mr-2 h-4 w-4" />
-                          {dispatchDate ? format(dispatchDate, "dd/MM/yyyy", { locale: ptBR }) : "Selecione"}
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent className="w-auto p-0" align="start">
-                        <Calendar
-                          mode="single"
-                          selected={dispatchDate}
-                          onSelect={setDispatchDate}
-                          disabled={(date) => date < new Date(new Date().setHours(0, 0, 0, 0))}
-                          locale={ptBR}
-                          initialFocus
-                        />
-                      </PopoverContent>
-                    </Popover>
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="flex items-center gap-1.5">
-                      <Clock className="h-4 w-4" /> Horário
-                    </Label>
-                    <Input type="time" value={scheduledTime} onChange={(e) => setScheduledTime(e.target.value)} />
-                  </div>
-                </div>
-
-                {dispatchDate && scheduledTime && belowLeadTime && (
-                  <div className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3">
-                    <AlertTriangle className="h-5 w-5 text-warning shrink-0 mt-0.5" />
-                    <div className="text-sm">
-                      <p className="font-medium text-warning-foreground">Antecedência curta</p>
-                      <p className="text-warning-foreground/90">
-                        Recomendamos enviar com pelo menos <strong>3 horas</strong> de antecedência.
-                        {leadHours !== null && leadHours >= 0
-                          ? ` Faltam apenas ${leadHours.toFixed(1)}h para o horário escolhido — pode não dar tempo de processarmos.`
-                          : " O horário escolhido já passou."}
-                      </p>
-                    </div>
-                  </div>
-                )}
-                {dispatchDate && scheduledTime && !belowLeadTime && leadHours !== null && leadHours < 6 && (
-                  <div className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3">
-                    <AlertTriangle className="h-5 w-5 text-warning shrink-0 mt-0.5" />
-                    <p className="text-sm text-warning-foreground">
-                      Prazo apertado: faltam {leadHours.toFixed(1)}h. Recomendamos enviar com mais tempo para evitar
-                      imprevistos.
-                    </p>
-                  </div>
-                )}
-
                 <div className="space-y-2">
                   <Label className="flex items-center gap-1.5">
-                    <MousePointerClick className="h-4 w-4" /> Botões da Mensagem
-                    <span className="text-xs text-muted-foreground font-normal">(opcional, máx. 2)</span>
+                    <MousePointerClick className="h-4 w-4" /> Botão da Mensagem *
                   </Label>
-                  <div className="space-y-2">
-                    {buttons.map((b, i) => (
-                      <div key={i} className="rounded-md border p-2 space-y-2 bg-muted/30">
-                        <div className="flex items-center gap-2">
-                          <Select
-                            value={b.label || undefined}
-                            onValueChange={(val) =>
-                              setButtons((prev) => prev.map((v, idx) => (idx === i ? { ...v, label: val } : v)))
-                            }
-                          >
-                            <SelectTrigger className="flex-1">
-                              <SelectValue placeholder={`Texto do botão ${i + 1}`} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {BUTTON_LABEL_OPTIONS.map((opt) => (
-                                <SelectItem key={opt} value={opt}>
-                                  {opt}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-9 w-9 shrink-0"
-                            onClick={() => setButtons((prev) => prev.filter((_, idx) => idx !== i))}
-                          >
-                            <X className="h-4 w-4" />
-                          </Button>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <LinkIcon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                          <Input
-                            value={b.link}
-                            onChange={(e) =>
-                              setButtons((prev) =>
-                                prev.map((v, idx) => (idx === i ? { ...v, link: e.target.value } : v)),
-                              )
-                            }
-                            placeholder="Link de redirecionamento (https://...)"
-                            className="text-xs"
-                          />
-                        </div>
-                      </div>
-                    ))}
-                    {buttons.length < 2 && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="w-full"
-                        onClick={() => setButtons((prev) => [...prev, { label: "", link: "" }])}
-                      >
-                        <Plus className="h-4 w-4 mr-1" /> Adicionar botão
-                      </Button>
+                  {/* Um único botão, sempre "CLIQUE AQUI": o cliente só informa o link. */}
+                  <div className="rounded-md border p-2 space-y-2 bg-muted/30">
+                    <div className="flex h-9 items-center rounded-md border bg-background px-3 text-sm font-medium">
+                      {PORTAL_BUTTON_LABEL}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <LinkIcon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                      <Input
+                        aria-label="Link do botão"
+                        value={buttons[0]?.link ?? ""}
+                        onChange={(e) => setButtons(portalButtons(e.target.value))}
+                        placeholder="URL (https://...) ou telefone"
+                        className="text-xs"
+                      />
+                    </div>
+                    {!!buttons[0]?.link.trim() && !buttonLinkIsValid(buttons[0].link) && (
+                      <p className="text-xs text-destructive">
+                        Use uma URL (https://...) ou um número de telefone válido.
+                      </p>
                     )}
                   </div>
                 </div>
               </>
             )}
 
-            {/* ===== STEP 3: Contact List ===== */}
-            {currentStep === 3 && (
+            {/* ===== STEP 3: Data e horário ===== */}
+            {currentStep === SCHEDULE_STEP && (
+              <div className="grid gap-4 sm:grid-cols-[auto_1fr]">
+                <div className="space-y-2">
+                  <Label className="flex items-center gap-1.5">
+                    <CalendarIcon className="h-4 w-4" /> Data do Disparo *
+                  </Label>
+                  <div className="rounded-md border w-fit">
+                    <Calendar
+                      mode="single"
+                      selected={dispatchDate}
+                      onSelect={setDispatchDate}
+                      defaultMonth={dispatchDate}
+                      disabled={(date) => date < new Date(new Date().setHours(0, 0, 0, 0))}
+                      locale={ptBR}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-2 min-w-0">
+                  <Label className="flex items-center gap-1.5">
+                    <Clock className="h-4 w-4" /> Horário *
+                    {dispatchDate && (
+                      <span className="text-xs font-normal text-muted-foreground">
+                        · {format(dispatchDate, "EEEE, dd/MM", { locale: ptBR })}
+                      </span>
+                    )}
+                  </Label>
+                  <PortalTimeSlotPicker
+                    token={token}
+                    date={dispatchDate}
+                    value={scheduledTime}
+                    onChange={setScheduledTime}
+                    onModeChange={setSlotsMode}
+                    refreshKey={slotsRefresh}
+                  />
+                  {dispatchDate && scheduledTime && belowLeadTime && (
+                    <div className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3">
+                      <AlertTriangle className="h-5 w-5 text-warning shrink-0 mt-0.5" />
+                      <div className="text-sm">
+                        <p className="font-medium text-warning-foreground">Antecedência curta</p>
+                        <p className="text-warning-foreground/90">
+                          Recomendamos enviar com pelo menos <strong>3 horas</strong> de antecedência.
+                          {leadHours !== null && leadHours >= 0
+                            ? ` Faltam apenas ${leadHours.toFixed(1)}h para o horário escolhido — pode não dar tempo de processarmos.`
+                            : " O horário escolhido já passou."}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  {dispatchDate && scheduledTime && !slotsMode && !belowLeadTime && leadHours !== null && leadHours < 6 && (
+                    <div className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3">
+                      <AlertTriangle className="h-5 w-5 text-warning shrink-0 mt-0.5" />
+                      <p className="text-sm text-warning-foreground">
+                        Prazo apertado: faltam {leadHours.toFixed(1)}h. Recomendamos enviar com mais tempo para evitar
+                        imprevistos.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ===== STEP 4: Contact List ===== */}
+            {currentStep === 4 && (
               <>
                 <div className="space-y-2">
                   <Label className="flex items-center gap-1.5">
@@ -1003,7 +1076,7 @@ export function PortalSubmissionForm({
                   <input
                     ref={contactRef}
                     type="file"
-                    accept=".csv,.xlsx,.xls,.txt"
+                    accept=".csv,.xlsx,.xls"
                     className="hidden"
                     multiple
                     onChange={(e) =>
@@ -1098,8 +1171,8 @@ export function PortalSubmissionForm({
               </>
             )}
 
-            {/* ===== STEP 4: Confirmation ===== */}
-            {currentStep === 4 && (
+            {/* ===== STEP 5: Confirmation ===== */}
+            {currentStep === LAST_STEP && (
               <div className="space-y-4">
                 <div className="rounded-lg border p-4 space-y-3 bg-muted/20">
                   <div className="flex items-center gap-3">
@@ -1135,7 +1208,7 @@ export function PortalSubmissionForm({
                   </div>
                   {buttons.filter((b) => b.label.trim()).length > 0 && (
                     <div>
-                      <p className="text-xs text-muted-foreground mb-1">Botões</p>
+                      <p className="text-xs text-muted-foreground mb-1">Botão</p>
                       <ul className="space-y-1">
                         {buttons
                           .filter((b) => b.label.trim())
@@ -1273,7 +1346,7 @@ export function PortalSubmissionForm({
               <Button variant="outline" onClick={goPrev} disabled={currentStep === 1 || submitting} className="flex-1">
                 <ArrowLeft className="h-4 w-4 mr-1" /> Anterior
               </Button>
-              {currentStep < 4 ? (
+              {currentStep < LAST_STEP ? (
                 <Button onClick={goNext} disabled={submitting} className="flex-1">
                   Próximo <ArrowRight className="h-4 w-4 ml-1" />
                 </Button>

@@ -39,6 +39,17 @@ export const BUTTON_LABEL_OPTIONS = [
 
 export type ButtonLabel = (typeof BUTTON_LABEL_OPTIONS)[number];
 
+/** No portal do cliente o botão tem sempre este texto (o portal-api também força). */
+export const PORTAL_BUTTON_LABEL: ButtonLabel = "CLIQUE AQUI";
+
+/** true quando o valor é uma URL http(s) válida ou um telefone brasileiro válido. */
+export function buttonLinkIsValid(link: string): boolean {
+  const v = String(link ?? "").trim();
+  if (!v) return false;
+  if (/^https?:\/\/.+\..+/i.test(v)) return true;
+  return !!normalizePhone(v);
+}
+
 /**
  * Normaliza números de teste para o formato 55DDDNUMERO (ex.: 5511927021663).
  * Aceita entrada com quebras de linha, vírgulas, ponto e vírgula ou espaços.

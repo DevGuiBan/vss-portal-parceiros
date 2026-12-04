@@ -107,6 +107,30 @@ interface PortalContextValue {
   listPresets: () => Promise<DemandPreset[]>;
   savePreset: (data: { id?: string; name: string; description?: string; payload: any }) => Promise<DemandPreset>;
   deletePreset: (id: string) => Promise<void>;
+  /** Módulos de horário de uma data, com vagas (portal-api "time-slots"). */
+  loadTimeSlots: (date: string) => Promise<PortalTimeSlots>;
+  /** Modelos de mensagem ativos no portal (portal-api "message-models"). */
+  loadMessageModels: () => Promise<PortalMessageModel[]>;
+}
+
+/** Modelo de mensagem do admin: o cliente preenche só as variáveis {{n}} do texto. */
+export interface PortalMessageModel {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  /** Nome de cada variável, na ordem ({{1}} = posição 0). */
+  labels: string[];
+  /** Exemplo de cada campo (dica no portal). */
+  examples?: string[];
+  mediaType: "TEXT" | "IMAGE" | "VIDEO";
+}
+
+/** Módulos de horário de uma data. enabled=false: o portal usa horário livre. */
+export interface PortalTimeSlots {
+  enabled: boolean;
+  leadHours?: number;
+  slots: { start: string; end: string; remaining: number; available: boolean; tooSoon: boolean }[];
 }
 
 export interface DemandPreset {
@@ -184,7 +208,10 @@ export function PortalProvider({ children }: { children: ReactNode }) {
     } catch {
       throw new Error("Resposta inválida do servidor.");
     }
-    if (!res.ok) throw new Error(json.error || "Erro desconhecido");
+    if (!res.ok) {
+      // status vai junto: 409 = horário lotado/fora do prazo (o formulário volta à etapa de horário).
+      throw Object.assign(new Error(json.error || "Erro desconhecido"), { status: res.status });
+    }
     return json;
   }, [baseUrl, buildAuthHeaders]);
 
@@ -397,12 +424,22 @@ export function PortalProvider({ children }: { children: ReactNode }) {
 
   const deletePreset = useCallback(async (id: string) => { await callApi("delete-preset", { id }); }, [callApi]);
 
+  const loadMessageModels = useCallback(async (): Promise<PortalMessageModel[]> => {
+    const res = await callApi("message-models");
+    return Array.isArray(res) ? (res as PortalMessageModel[]) : [];
+  }, [callApi]);
+
+  const loadTimeSlots = useCallback(
+    async (date: string): Promise<PortalTimeSlots> => (await callApi("time-slots", { date })) as PortalTimeSlots,
+    [callApi],
+  );
+
   const value = useMemo<PortalContextValue>(() => ({
     token, profile, responsible, submissions, overview, loading, error, switching,
     updateProfile, submitDispatch, updateSubmission, loadOverview, ensureFreshOverview, uploadFile,
     requestChange, deleteSubmission,
-    listPresets, savePreset, deletePreset,
-  }), [token, profile, responsible, submissions, overview, loading, error, switching, loadOverview, ensureFreshOverview, uploadFile, listPresets, savePreset, deletePreset]);
+    listPresets, savePreset, deletePreset, loadTimeSlots, loadMessageModels,
+  }), [token, profile, responsible, submissions, overview, loading, error, switching, loadOverview, ensureFreshOverview, uploadFile, listPresets, savePreset, deletePreset, loadTimeSlots, loadMessageModels]);
 
   return <PortalContext.Provider value={value}>{children}</PortalContext.Provider>;
 }
